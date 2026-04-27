@@ -1,0 +1,225 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: goldog-db
+    restart: unless-stopped
+    environment:
+      # production must supply strong credentials via .env — no insecure default 'postgres'.
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required (openssl rand -base64 32)}
+      POSTGRES_DB: ${POSTGRES_DB:-goldog}
+    # do not bind to a host port — access via `docker compose exec db psql ...`.
+    expose:
+      - "5432"
+    volumes:
+      - goldog-db-data:/var/lib/postgresql/data
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "work_mem=16MB"
+      - "-c"
+      - "maintenance_work_mem=128MB"
+      - "-c"
+      - "max_connections=100"
+      - "-c"
+      - "wal_compression=on"
+      - "-c"
+      - "log_min_duration_statement=500"
+      - "-c"
+      - "ssl=off"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-goldog}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 1g
+    cpus: 1.5
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks: [goldog]
+
+  redis:
+    image: redis:7-alpine
+    container_name: goldog-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      # only reachable on the internal docker network, but enforce auth as defense-in-depth.
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD required (openssl rand -base64 32)}"
+      - "--maxmemory"
+      - "512mb"
+      # BullMQ requires every key to remain — eviction would lose or duplicate jobs.
+      - "--maxmemory-policy"
+      - "noeviction"
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "everysec"
+      - "--save"
+      - "900 1"
+      - "--save"
+      - "300 10"
+      # disabling FLUSH/CONFIG/DEBUG via `--rename-command` is broken on Redis 7.4
+      # (the arg-to-config escape bug crashes the container at boot). Internal-only
+      # network + requirepass already isolates this instance; reintroduce via ACL
+      # if you ever go multi-tenant.
+    expose:
+      - "6379"
+    volumes:
+      - goldog-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "--no-auth-warning", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 640m
+    cpus: 0.5
+    # the redis entrypoint (docker-entrypoint.sh) starts as root and then setuid/setgid
+    # to the redis user. cap_drop:ALL therefore yields "operation not permitted";
+    # SETUID/SETGID/CHOWN/DAC_OVERRIDE/FOWNER are the minimum set required.
+    # no-new-privileges blocks setuid entirely, so we do NOT apply it to redis.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks: [goldog]
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrator
+    image: goldog-migrator:latest
+    container_name: goldog-migrate
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks: [goldog]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: goldog-app:latest
+    container_name: goldog-web
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      NEXT_TELEMETRY_DISABLED: "1"
+      # IP and HTTPS header trust policy. Set to "cf" only behind Cloudflare;
+      # use "xff" for generic reverse proxies (Render, nginx, etc).
+      TRUSTED_PROXY: "xff"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    # only expose externally via a reverse proxy (Cloudflare Tunnel, nginx, etc).
+    # WEB_HOST_PORT (in .env) lets multiple projects bind without colliding.
+    ports:
+      - "127.0.0.1:${WEB_HOST_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "node"
+        - "-e"
+        - "require('http').get('http://127.0.0.1:3000/api/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 1g
+    cpus: 2
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    # mode 1777 lets the nextjs uid (1001) write to the image cache.
+    # tmpfs is volatile — nothing persists across container restarts, so no secret residue.
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.next/cache:size=128m,mode=1777
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks: [goldog]
+
+  # Optional Cloudflare Tunnel — enable with `docker compose --profile tunnel up -d`.
+  # The container only boots when TUNNEL_TOKEN is provided.
+  # Configure the public hostname route in Cloudflare Zero Trust to point at web:3000.
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: goldog-tunnel
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      # an empty token is rejected at boot — set TUNNEL_TOKEN in .env when enabling this profile.
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      web:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks: [goldog]
+
+volumes:
+  goldog-db-data:
+  goldog-redis-data:
+
+networks:
+  goldog:
+    driver: bridge

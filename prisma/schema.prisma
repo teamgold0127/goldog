@@ -1,0 +1,134 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Project {
+  id             String  @id @default(cuid())
+  name           String
+  slug           String  @unique
+  description    String?
+
+  githubOwner   String
+  githubRepo    String
+  githubRepoUrl String
+  defaultBranch String  @default("main")
+  isPrivate     Boolean @default(false)
+
+  renderServiceId String? @unique
+  renderDashUrl   String?
+  publishedUrl    String?
+
+  githubWebhookId     Int?
+  githubWebhookSecret String?
+
+  pullRequestPreviewsEnabled Boolean @default(true)
+
+  template      String @default("vite-react")
+  buildCommand  String @default("npm install && npm run build")
+  publishPath   String @default("./dist")
+  rootDir       String @default(".")
+
+  lastDeployId     String?
+  lastDeployStatus String?
+  lastDeployedAt   DateTime?
+  lastCheckedAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  deployments Deployment[]
+
+  @@index([lastDeployStatus])
+  @@index([updatedAt])
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  githubLogin   String?   @unique
+
+  accounts Account[]
+  sessions Session[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+model Job {
+  id        String   @id @default(cuid())
+  queue     String
+  status    String   @default("pending")
+  progress  Int      @default(0)
+  step      String?
+  payload   Json
+  result    Json?
+  error     String?
+  projectId String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([queue, status])
+  @@index([createdAt])
+}
+
+model Deployment {
+  id             String    @id @default(cuid())
+  projectId      String
+  renderDeployId String    @unique
+  status         String
+  commit         String?
+  commitMessage  String?
+  triggeredBy    String?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  pullRequestId  Int?
+  pullRequestUrl String?
+  previewUrl     String?
+  createdAt      DateTime  @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@index([pullRequestId])
+}

@@ -1,0 +1,86 @@
+databases:
+  - name: goldog-db
+    databaseName: goldog
+    user: goldog
+    plan: free
+    region: oregon
+
+services:
+  - type: web
+    name: goldog
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    region: oregon
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /api/health
+    preDeployCommand: sh -c 'if [ -d prisma/migrations ] && [ "$(ls -A prisma/migrations 2>/dev/null)" ]; then npx prisma migrate deploy; else npx prisma db push --skip-generate; fi'
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: goldog-db
+          property: connectionString
+      - key: NODE_ENV
+        value: production
+      - key: NEXT_TELEMETRY_DISABLED
+        value: "1"
+      - key: TRUSTED_PROXY
+        value: xff
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_OWNER
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_OWNER_ID
+        sync: false
+      - key: RENDER_REGION
+        value: oregon
+      - key: INTERNAL_CRON_TOKEN
+        generateValue: true
+      - key: RENDER_WEBHOOK_SECRET
+        generateValue: true
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: AUTH_TRUST_HOST
+        value: "true"
+      - key: AUTH_URL
+        sync: false
+      - key: AUTH_GITHUB_ID
+        sync: false
+      - key: AUTH_GITHUB_SECRET
+        sync: false
+      - key: ALLOWED_GITHUB_USERS
+        sync: false
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: REDIS_URL
+        sync: false
+
+  - type: cron
+    name: goldog-sync
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    region: oregon
+    branch: main
+    schedule: "*/5 * * * *"
+    dockerCommand: >-
+      node -e "fetch('https://' + process.env.APP_HOST + '/api/cron/sync', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + process.env.INTERNAL_CRON_TOKEN }
+      }).then(r => r.json()).then(j => { console.log(JSON.stringify(j)); process.exit(j.success ? 0 : 1); }).catch(e => { console.error(e); process.exit(1); })"
+    envVars:
+      - key: APP_HOST
+        fromService:
+          name: goldog
+          type: web
+          property: host
+      - key: INTERNAL_CRON_TOKEN
+        fromService:
+          name: goldog
+          type: web
+          envVarKey: INTERNAL_CRON_TOKEN
